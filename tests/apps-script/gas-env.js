@@ -10,7 +10,12 @@ const path = require('path');
 const vm = require('vm');
 const { spawnSync } = require('child_process');
 
-const CODE_PATH = path.join(__dirname, '..', '..', 'apps-script', 'Code.gs');
+const APPS_SCRIPT_DIR = path.join(__dirname, '..', '..', 'apps-script');
+
+function scriptFiles(order) {
+  if (order) return order;
+  return fs.readdirSync(APPS_SCRIPT_DIR).filter((f) => f.endsWith('.gs')).sort();
+}
 
 // --- UrlFetchApp ------------------------------------------------------------
 // Synchronous HTTP via a child Node process; secrets travel over stdin, never argv.
@@ -548,7 +553,7 @@ class FakeMailbox {
 
 class SimulatedKill extends Error {}
 
-function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => u } = {}) {
+function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => u, files = null, globals = {} } = {}) {
   const mailbox = new FakeMailbox(me);
   const props = new Map();
   const triggers = [];
@@ -622,6 +627,7 @@ function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => 
       computeDigest: (alg, value) => signed(crypto.createHash(alg).update(String(value), 'utf8').digest()),
       computeHmacSha256Signature: (value, key) => signed(crypto.createHmac('sha256', String(key)).update(String(value), 'utf8').digest()),
       newBlob: (data, contentType, name) => makeBlob(data, contentType, name),
+      getUuid: () => crypto.randomUUID(),
     },
     ScriptApp: {
       newTrigger: (fn) => ({
@@ -635,14 +641,19 @@ function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => 
           }),
         }),
       }),
+      getOAuthToken: () => 'fake-oauth-token',
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger: (t) => { const i = triggers.indexOf(t); if (i >= 0) triggers.splice(i, 1); },
     },
     Gmail: mailbox.advancedService(),
     GmailApp: mailbox.gmailApp(),
   };
+  Object.assign(sandbox, globals);
   const ctx = vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(CODE_PATH, 'utf8'), ctx, { filename: 'Code.gs' });
+  for (const name of scriptFiles(files)) {
+    const filePath = path.join(APPS_SCRIPT_DIR, name);
+    vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: name });
+  }
   rt.ctx = ctx;
   rt.call = (fn, ...args) => ctx[fn](...args);
   rt.logText = () => logs.map((l) => l.line).join('\n');
@@ -651,4 +662,4 @@ function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => 
   return rt;
 }
 
-module.exports = { createRuntime, SimulatedKill, parseMime, decodeWords };
+module.exports = { createRuntime, SimulatedKill, parseMime, decodeWords, makeBlob, toBuffer, syncFetch };

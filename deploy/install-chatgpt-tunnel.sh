@@ -1,29 +1,21 @@
 #!/usr/bin/env bash
-# Connects the backend's MCP endpoint to ChatGPT through an OpenAI Secure MCP
+# Connects the gws-mcp MCP endpoint to ChatGPT through an OpenAI Secure MCP
 # Tunnel, as a systemd user service. No root needed. Safe to re-run.
 #
 #   deploy/install-chatgpt-tunnel.sh --tunnel-id tunnel_XXXX              asks for the key (hidden)
-#   deploy/install-chatgpt-tunnel.sh --tunnel-id tunnel_XXXX --key-from ~/.config/google-tasks-mcp/tunnel.env
+#   deploy/install-chatgpt-tunnel.sh --tunnel-id tunnel_XXXX --key-from ~/.config/school-email-sync/chatgpt-tunnel.env
 #   deploy/install-chatgpt-tunnel.sh --tunnel-id tunnel_XXXX --key-from-env   uses $CONTROL_PLANE_API_KEY
-#   deploy/install-chatgpt-tunnel.sh --new-key ...                          replace the stored key
-#
-# Needs, from the OpenAI platform (see README, "ChatGPT"):
-#   * a tunnel:  https://platform.openai.com/settings/organization/tunnels  -> tunnel_...
-#   * a runtime API key with Tunnels Read + Use:
-#                https://platform.openai.com/settings/organization/api-keys
-#
-# It writes ~/.config/school-email-sync/chatgpt-tunnel.env (0600, the key),
-# ~/.config/tunnel-client/school-gmail.yaml (the profile) and the user unit
-# school-email-sync-chatgpt.service, then starts it and waits for readiness.
+#   deploy/install-chatgpt-tunnel.sh --profile gws-mcp --new-key ...
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TC="${TUNNEL_CLIENT:-/usr/local/bin/tunnel-client}"
-PROFILE=school-gmail
-UNIT=school-email-sync-chatgpt.service
-CONF_DIR="$HOME/.config/school-email-sync"
+PROFILE="${PROFILE:-gws-mcp}"
+UNIT=gws-mcp-chatgpt.service
+CONF_DIR="$HOME/.config/gws-mcp"
 KEY_FILE="$CONF_DIR/chatgpt-tunnel.env"
-HEALTH_ADDR=127.0.0.1:8081
+LEGACY_KEY="$HOME/.config/school-email-sync/chatgpt-tunnel.env"
+HEALTH_ADDR="${HEALTH_ADDR:-127.0.0.1:8081}"
 
 tunnel_id=""
 key_from=""
@@ -32,10 +24,11 @@ new_key=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --tunnel-id) tunnel_id=${2:-}; shift 2 ;;
+    --profile) PROFILE=${2:-}; shift 2 ;;
     --key-from) key_from=${2:-}; shift 2 ;;
     --key-from-env) key_from_env=1; shift ;;
     --new-key) new_key=1; shift ;;
-    -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -49,13 +42,15 @@ if [[ ! -x $TC ]]; then
   exit 1
 fi
 existing_id="$(sed -n 's/^ *tunnel_id: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$HOME/.config/tunnel-client/$PROFILE.yaml" 2>/dev/null || true)"
+if [[ -z $existing_id && -f "$HOME/.config/tunnel-client/school-gmail.yaml" ]]; then
+  existing_id="$(sed -n 's/^ *tunnel_id: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$HOME/.config/tunnel-client/school-gmail.yaml" 2>/dev/null || true)"
+fi
 tunnel_id="${tunnel_id:-$existing_id}"
 if [[ ! $tunnel_id =~ ^tunnel_[A-Za-z0-9]{8,64}$ ]]; then
   echo "Pass --tunnel-id tunnel_... (create one at https://platform.openai.com/settings/organization/tunnels)." >&2
   exit 2
 fi
 
-# The MCP endpoint must be up (backend >= MCP support, MCP_LISTEN_ADDR not "off").
 mcp_addr="$(sed -n 's/^MCP_LISTEN_ADDR=//p' "$CONF_DIR/backend.env" 2>/dev/null | tail -n1 || true)"
 mcp_addr="${mcp_addr:-127.0.0.1:8767}"
 if [[ $mcp_addr == off ]]; then
@@ -71,6 +66,10 @@ fi
 
 # 1. Runtime API key: stored once, never printed.
 install -d -m 0700 "$CONF_DIR"
+if [[ ! -s $KEY_FILE && -s $LEGACY_KEY && -z $new_key && -z $key_from && -z $key_from_env ]]; then
+  install -m 0600 "$LEGACY_KEY" "$KEY_FILE"
+  echo "Migrated runtime key from $LEGACY_KEY -> $KEY_FILE (0600)."
+fi
 if [[ -s $KEY_FILE && -z $new_key ]]; then
   echo "Using the key already stored in $KEY_FILE (pass --new-key to replace it)."
 else
@@ -110,17 +109,21 @@ fi
   --mcp-server-url "$mcp_url" --health-listen-addr "$HEALTH_ADDR" --force >/dev/null
 echo "Wrote profile ~/.config/tunnel-client/$PROFILE.yaml (tunnel $tunnel_id -> $mcp_url)."
 
-# 3. Preflight with the real key: control plane reachable, tunnel usable, MCP answers.
+# 3. Preflight.
 echo "Running tunnel-client doctor ..."
 if ! (set -a && . "$KEY_FILE" && set +a && "$TC" doctor --profile "$PROFILE" --explain); then
-  echo "doctor reported problems (above). Common causes: the key lacks Tunnels Read + Use, the tunnel id is wrong," >&2
-  echo "or the tunnel is not linked to your ChatGPT workspace. The service is installed anyway and keeps retrying." >&2
+  echo "doctor reported problems (above). The service is installed anyway and keeps retrying." >&2
 fi
 
-# 4. Service.
+# 4. Stop legacy tunnel unit if active to avoid health port clash.
+if systemctl --user is-active school-email-sync-chatgpt.service >/dev/null 2>&1; then
+  systemctl --user stop school-email-sync-chatgpt.service
+  systemctl --user disable school-email-sync-chatgpt.service >/dev/null 2>&1 || true
+fi
+
 unit_dir="$HOME/.config/systemd/user"
 install -d -m 0755 "$unit_dir"
-sed "s|@REPO@|$REPO|g" "$REPO/deploy/$UNIT" >"$unit_dir/$UNIT.tmp"
+sed -e "s|@REPO@|$REPO|g" -e "s|@PROFILE@|$PROFILE|g" "$REPO/deploy/$UNIT" >"$unit_dir/$UNIT.tmp"
 mv -f "$unit_dir/$UNIT.tmp" "$unit_dir/$UNIT"
 systemctl --user daemon-reload
 systemctl --user enable "$UNIT" >/dev/null
@@ -129,7 +132,6 @@ systemctl --user restart "$UNIT"
 # 5. Readiness.
 if curl -fs --retry 30 --retry-delay 1 --retry-all-errors --max-time 2 "http://$HEALTH_ADDR/readyz" >/dev/null; then
   echo "$UNIT is running and the tunnel is ready (status page: http://$HEALTH_ADDR/ui)."
-  echo "Next: add the connector in ChatGPT (README, \"ChatGPT\")."
 else
   echo "$UNIT did not become ready; recent log:" >&2
   journalctl --user -u "$UNIT" -n 30 --no-pager -o cat >&2 || true

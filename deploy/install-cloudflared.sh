@@ -17,17 +17,18 @@
 # it did not install.
 set -euo pipefail
 
-EXPECTED_TUNNEL_ID="${EXPECTED_TUNNEL_ID:-0e9e0e6f-a472-4463-8f71-aa093343bedf}" # "School Email Sync"
+EXPECTED_TUNNEL_ID="${EXPECTED_TUNNEL_ID:-0e9e0e6f-a472-4463-8f71-aa093343bedf}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT=/etc/systemd/system/cloudflared.service
 ENV_FILE=/etc/cloudflared/school-email-sync.env
-MARKER="deploy/install-cloudflared.sh (school-gmail-mcp)"
+MARKER="deploy/install-cloudflared.sh (zero-auth-google-workspace-mcp)"
+LEGACY_MARKER="deploy/install-cloudflared.sh (school-gmail-mcp)"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run with sudo: sudo $0" >&2
   exit 1
 fi
-if [[ -f $UNIT ]] && ! grep -qF "$MARKER" "$UNIT"; then
+if [[ -f $UNIT ]] && ! grep -qF "$MARKER" "$UNIT" && ! grep -qF "$LEGACY_MARKER" "$UNIT"; then
   echo "$UNIT already exists and was not installed by this script; leaving it alone." >&2
   exit 1
 fi

@@ -1,4 +1,4 @@
-module github.com/Danielw412/school-gmail-mcp/backend
+module github.com/Danielw412/zero-auth-google-workspace-mcp/backend
 
 go 1.22.2
 

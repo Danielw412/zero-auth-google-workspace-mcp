@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
-# Installs or updates the backend as a systemd user service. No root needed.
+# Installs or updates the gws-mcp backend as a systemd user service. No root needed.
 #
 #   make install            (builds first, then runs this script)
 #
-# Safe to re-run: the binary is replaced atomically, secrets are only generated
-# when ~/.config/school-email-sync/backend.env does not exist yet, and the
-# service is restarted at the end.
+# Safe to re-run:
+#   - the binary is replaced atomically,
+#   - if upgrading from a legacy school-email-sync install (~/.config/school-email-sync),
+#     existing secrets and mail.db are migrated automatically into ~/.config/gws-mcp
+#     and ~/.local/state/gws-mcp (stopping the old unit first so SQLite is consistent),
+#   - otherwise secrets are generated once on first install,
+#   - and gws-mcp.service is enabled and restarted at the end.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NAME=school-email-sync
+NAME=gws-mcp
+LEGACY=school-email-sync
 BIN_SRC="$REPO/backend/bin/$NAME"
 BIN_DST="$HOME/.local/bin/$NAME"
 CONF_DIR="$HOME/.config/$NAME"
 ENV_FILE="$CONF_DIR/backend.env"
+LEGACY_CONF="$HOME/.config/$LEGACY/backend.env"
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}"
+STATE_DIR="$STATE_ROOT/$NAME"
+LEGACY_STATE="$STATE_ROOT/$LEGACY"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$NAME.service"
 
@@ -32,18 +41,44 @@ install -m 0755 "$BIN_SRC" "$BIN_DST.new"
 mv -f "$BIN_DST.new" "$BIN_DST"
 echo "installed $BIN_DST ($("$BIN_DST" version))"
 
-# 2. Configuration and secrets: created once, never overwritten or printed.
+# 2. Configuration & optional one-time migration from legacy school-email-sync.
 install -d -m 0700 "$CONF_DIR"
+if [[ -L $STATE_DIR ]]; then
+  echo "$STATE_DIR is a symlink to $(readlink -f "$STATE_DIR"); stop the service and move the database first." >&2
+  exit 1
+fi
+install -d -m 0700 "$STATE_DIR"
+
+if [[ ! -f $ENV_FILE && -f $LEGACY_CONF ]]; then
+  echo "migrating configuration from $LEGACY_CONF -> $ENV_FILE"
+  install -m 0600 "$LEGACY_CONF" "$ENV_FILE"
+fi
+
+if [[ ! -f "$STATE_DIR/workspace.db" && ! -f "$STATE_DIR/mail.db" && -f "$LEGACY_STATE/mail.db" ]]; then
+  if systemctl --user is-active "$LEGACY.service" >/dev/null 2>&1; then
+    echo "stopping legacy $LEGACY.service before migrating database ..."
+    systemctl --user stop "$LEGACY.service"
+    systemctl --user disable "$LEGACY.service" >/dev/null 2>&1 || true
+  fi
+  echo "migrating database from $LEGACY_STATE/mail.db -> $STATE_DIR/workspace.db"
+  cp -a "$LEGACY_STATE/mail.db" "$STATE_DIR/workspace.db"
+  [[ -f "$LEGACY_STATE/mail.db-wal" ]] && cp -a "$LEGACY_STATE/mail.db-wal" "$STATE_DIR/workspace.db-wal"
+  [[ -f "$LEGACY_STATE/mail.db-shm" ]] && cp -a "$LEGACY_STATE/mail.db-shm" "$STATE_DIR/workspace.db-shm"
+  chmod 600 "$STATE_DIR"/workspace.db* 2>/dev/null || true
+fi
+
 if [[ ! -f $ENV_FILE ]]; then
   (
     umask 077
     {
-      echo "# School Email Sync backend settings (see .env.example in the repository)."
+      echo "# Zero-Auth Google Workspace MCP backend settings (see .env.example in the repository)."
       echo "# SYNC_SECRET goes into the Apps Script Script Property of the same name."
       echo "SYNC_SECRET=$("$BIN_DST" gen-secret)"
-      echo "# For local tools only (search, queueing send/reply). Never give this to Apps Script."
+      echo "# For local tools only (search, queueing actions). Never give this to Apps Script."
       echo "API_SECRET=$("$BIN_DST" gen-secret)"
       echo "LISTEN_ADDR=127.0.0.1:8766"
+      echo "# Workspace services to enable: all, or a list such as gmail,drive,docs,calendar"
+      echo "ENABLED_SERVICES=all"
     } >"$ENV_FILE.tmp"
     mv -f "$ENV_FILE.tmp" "$ENV_FILE"
   )
@@ -51,15 +86,7 @@ if [[ ! -f $ENV_FILE ]]; then
 fi
 chmod 600 "$ENV_FILE"
 
-# 3. systemd user unit. The state directory (database) must exist before the first
-# start: otherwise systemd 254+ sees ~/.config/$NAME, assumes an upgrade from an
-# old layout, and symlinks the state directory to the config directory.
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$NAME"
-if [[ -L $STATE_DIR ]]; then
-  echo "$STATE_DIR is a symlink to $(readlink -f "$STATE_DIR"); stop the service and move the database first." >&2
-  exit 1
-fi
-install -d -m 0700 "$STATE_DIR"
+# 3. systemd user unit.
 install -d -m 0755 "$UNIT_DIR"
 sed "s|@REPO@|$REPO|g" "$REPO/deploy/$UNIT" >"$UNIT_DIR/$UNIT.tmp"
 mv -f "$UNIT_DIR/$UNIT.tmp" "$UNIT_DIR/$UNIT"
@@ -72,9 +99,9 @@ if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]];
   echo "         Fix with: sudo loginctl enable-linger $USER" >&2
 fi
 
-# Attachment conversion (optional tools).
+# Attachment / file conversion (optional tools).
 command -v pdftotext >/dev/null && command -v pdftoppm >/dev/null ||
-  echo "NOTE: install poppler-utils for PDF text in get_attachment (sudo apt install poppler-utils)." >&2
+  echo "NOTE: install poppler-utils for PDF text conversion (sudo apt install poppler-utils)." >&2
 command -v bwrap >/dev/null ||
   echo "NOTE: install bubblewrap so PDF converters run sandboxed (sudo apt install bubblewrap)." >&2
 

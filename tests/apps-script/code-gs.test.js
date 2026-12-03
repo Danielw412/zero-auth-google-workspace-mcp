@@ -1,14 +1,14 @@
 'use strict';
-// Exercises apps-script/Code.gs against a real backend.
+// Exercises apps-script/*.gs (Core.gs + Gmail.gs) against a real gws-mcp backend.
 //
-// Local mode (default): starts backend/bin/school-email-sync on a free loopback
+// Local mode (default): starts backend/bin/gws-mcp on a free loopback
 // port with a throwaway database.
 //   node --test tests/apps-script/code-gs.test.js
 //
-// End-to-end mode: Code.gs talks to the public Cloudflare hostname; assertions
+// End-to-end mode: Apps Script talks to the public Cloudflare hostname; assertions
 // use the local client API. Only run this against a fresh, empty deployment:
-// it writes synthetic messages and actions (see README, "Deployment smoke test").
-//   SES_E2E_URL=https://host SES_SYNC_SECRET=... SES_API_SECRET=... node --test tests/apps-script/code-gs.test.js
+// it writes synthetic messages and actions.
+//   GWS_E2E_URL=https://host GWS_SYNC_SECRET=... GWS_API_SECRET=... node --test tests/apps-script/code-gs.test.js
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -22,7 +22,7 @@ const path = require('path');
 const { createRuntime } = require('./gas-env');
 
 const REPO = path.join(__dirname, '..', '..');
-const E2E_URL = process.env.SES_E2E_URL || '';
+const E2E_URL = process.env.GWS_E2E_URL || process.env.SES_E2E_URL || '';
 const FAKE_URL = 'https://backend.test';
 const DAY = 86400000;
 
@@ -61,10 +61,10 @@ async function waitHealthy(timeoutMs = 10000) {
 }
 
 async function startBackend(extraEnv = {}) {
-  const bin = process.env.SES_BACKEND_BIN || path.join(REPO, 'backend', 'bin', 'school-email-sync');
+  const bin = process.env.GWS_BACKEND_BIN || process.env.SES_BACKEND_BIN || path.join(REPO, 'backend', 'bin', 'gws-mcp');
   backend = spawn(bin, ['serve'], {
     env: Object.assign({
-      PATH: process.env.PATH, LISTEN_ADDR: new URL(localBase).host, DB_PATH: path.join(tmpDir, 'mail.db'),
+      PATH: process.env.PATH, LISTEN_ADDR: new URL(localBase).host, DB_PATH: path.join(tmpDir, 'workspace.db'),
       SYNC_SECRET: syncSecret, API_SECRET: apiSecret, LOG_LEVEL: process.env.VERBOSE ? 'debug' : 'error',
       MCP_LISTEN_ADDR: new URL(mcpBase).host, // a free port: the installed service uses the default one
     }, extraEnv),
@@ -946,6 +946,61 @@ test('the Drafts folder is synced; edits keep the thread and files; drafts can b
   if (E2E_URL) return t.skip('draft list checked through MCP locally only');
   const ids = (await listDrafts()).drafts.map((d) => d.draft_id);
   assert.ok(!ids.includes(reply.draftId) && !ids.includes(blank.draftId), JSON.stringify(ids));
+});
+
+test('Apps Script modules are load-order independent and serve signed v2 Workspace RPC', () => {
+  const reversed = createRuntime({ files: ['Gmail.gs', 'Core.gs'] });
+  reversed.props.set('BACKEND_URL', FAKE_URL);
+  reversed.props.set('SYNC_SECRET', syncSecret);
+  reversed.props.set('BRIDGE_WEBAPP_SECRET', fetchSecret);
+
+  // Register a mock Docs RPC handler (as a future Docs.gs file would).
+  reversed.ctx.GWS.rpc['docs.get'] = (params) => ({ result: { id: params.id, title: 'Lab Notes' } });
+
+  const ts = Date.now();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  // params travel as the exact JSON text that was signed.
+  const params = JSON.stringify({ id: 'doc_123', note: 'Q&A <b>\u2028' });
+  const paramsHash = crypto.createHash('sha256').update(params).digest('hex');
+  const maxBytes = 1048576;
+  const sig = crypto.createHmac('sha256', fetchSecret)
+    .update(['gws-mcp rpc request v2', ts, nonce, 'docs.get', paramsHash, maxBytes].join('\n'))
+    .digest('hex');
+
+  const post = (body) => JSON.parse(reversed.call('doPost', { postData: { contents: JSON.stringify(body) } }).getContent());
+  const ok = post({ v: 2, ts, nonce, method: 'docs.get', params, maxBytes, sig });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.v, 2);
+  assert.deepEqual(ok.result, { id: 'doc_123', title: 'Lab Notes' });
+  const wantDigest = crypto.createHash('sha256').update(JSON.stringify(ok.result)).digest('hex');
+  assert.equal(ok.sha256, wantDigest);
+  const wantSig = crypto.createHmac('sha256', fetchSecret)
+    .update(['gws-mcp rpc response v2', nonce, 0, wantDigest, '', ''].join('\n'))
+    .digest('hex');
+  assert.equal(ok.sig, wantSig);
+
+  // Replay is refused.
+  const replay = post({ v: 2, ts, nonce, method: 'docs.get', params, maxBytes, sig });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.error.code, 'replayed');
+
+  // Unknown method returns unknown_method.
+  const nonce2 = crypto.randomBytes(16).toString('hex');
+  const sig2 = crypto.createHmac('sha256', fetchSecret)
+    .update(['gws-mcp rpc request v2', ts, nonce2, 'slides.missing', paramsHash, maxBytes].join('\n'))
+    .digest('hex');
+  const missing = post({ v: 2, ts, nonce: nonce2, method: 'slides.missing', params, maxBytes, sig: sig2 });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'unknown_method');
+
+  // Params given as a parsed object (not the signed text) are refused.
+  const nonce3 = crypto.randomBytes(16).toString('hex');
+  const sig3 = crypto.createHmac('sha256', fetchSecret)
+    .update(['gws-mcp rpc request v2', ts, nonce3, 'docs.get', paramsHash, maxBytes].join('\n'))
+    .digest('hex');
+  const objectParams = post({ v: 2, ts, nonce: nonce3, method: 'docs.get', params: JSON.parse(params), maxBytes, sig: sig3 });
+  assert.equal(objectParams.ok, false);
+  assert.equal(objectParams.error.code, 'bad_request');
 });
 
 function decodeWordsForTest(s) {

@@ -1,13 +1,11 @@
 # Installed as /etc/systemd/system/cloudflared.service by
-# deploy/install-cloudflared.sh (school-gmail-mcp).
+# deploy/install-cloudflared.sh (zero-auth-google-workspace-mcp).
 #
-# Runs the existing remotely managed tunnel "School Email Sync". Its public
-# hostname and origin (http://127.0.0.1:8766) are configured in the Cloudflare
-# dashboard. This matches the unit `cloudflared service install` writes, except
-# that the token comes from a root-only environment file instead of the command
-# line, so it is not visible in `ps` or `systemctl show`.
+# Runs the remotely managed Cloudflare Tunnel forwarding to http://127.0.0.1:8766.
+# The token comes from a root-only environment file instead of the command line,
+# so it is not visible in `ps` or `systemctl show`.
 [Unit]
-Description=cloudflared (Cloudflare Tunnel "School Email Sync")
+Description=cloudflared (Cloudflare Tunnel for Zero-Auth Google Workspace MCP)
 After=network-online.target
 Wants=network-online.target
 
