@@ -1,0 +1,83 @@
+# Tests every push and pull request, builds static Linux binaries for amd64 and
+# arm64, and on a version tag (v1.2.3) publishes them as a GitHub Release.
+#
+# To release: set VERSION in apps-script/Core.gs, add a "## [1.2.3]" section to
+# CHANGELOG.md, commit, then `git tag v1.2.3 && git push origin v1.2.3`.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # only used on tags, to create the release
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Go, the arm64 cross compiler and qemu
+        run: |
+          go_version="$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -n1)"
+          curl -fsSL "https://go.dev/dl/$go_version.linux-amd64.tar.gz" | tar -C "$RUNNER_TEMP" -xz
+          echo "$RUNNER_TEMP/go/bin" >>"$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user-static >/dev/null
+          "$RUNNER_TEMP/go/bin/go" version
+          node --version
+
+      - name: Check that the tag matches Core.gs and CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v="$(sed -n "s/^var VERSION = '\([^']*\)';.*/\1/p" apps-script/Core.gs)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::apps-script/Core.gs VERSION is $v, tag is $GITHUB_REF_NAME"; exit 1; }
+          grep -q "^## \[$v\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## [$v]' section"; exit 1; }
+
+      - name: Test
+        run: make test
+
+      - name: Build release archives
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then version="$GITHUB_REF_NAME"; else version="dev-${GITHUB_SHA::7}"; fi
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          make dist VERSION="$version" ARCH=amd64
+          make dist VERSION="$version" ARCH=arm64 CC=aarch64-linux-gnu-gcc
+          file dist/*/gws-mcp
+          test "$(dist/gws-mcp-$version-linux-amd64/gws-mcp version)" = "$version"
+          test "$(qemu-aarch64-static dist/gws-mcp-$version-linux-arm64/gws-mcp version)" = "$version"
+
+      - name: Collect assets
+        run: |
+          mkdir assets
+          cp dist/*.tar.gz scripts/install.sh assets/
+          cp "dist/gws-mcp-$VERSION-linux-amd64/apps-script/gws-mcp.gs" \
+             "dist/gws-mcp-$VERSION-linux-amd64/apps-script/appsscript.json" assets/
+          (cd assets && sha256sum * >SHA256SUMS && cat SHA256SUMS)
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${VERSION#v}"
+          {
+            awk -v v="$v" '$0 ~ "^## \\[" v "\\]" { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md
+            echo
+            echo "## Install or update"
+            echo
+            echo 'On your Linux server (amd64 or arm64, systemd):'
+            echo
+            echo '```bash'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | bash"
+            echo '```'
+            echo
+            echo "For Apps Script, download **gws-mcp.gs** and **appsscript.json** below. Setup guide: https://github.com/$GITHUB_REPOSITORY#quick-start"
+          } >notes.md
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

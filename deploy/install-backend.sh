@@ -2,6 +2,7 @@
 # Installs or updates the gws-mcp backend as a systemd user service. No root needed.
 #
 #   make install            (builds first, then runs this script)
+#   BIN_SRC=path/to/gws-mcp deploy/install-backend.sh   (used by install.sh for release builds)
 #
 # Safe to re-run:
 #   - the binary is replaced atomically,
@@ -15,7 +16,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME=gws-mcp
 LEGACY=school-email-sync
-BIN_SRC="$REPO/backend/bin/$NAME"
+BIN_SRC="${BIN_SRC:-$REPO/backend/bin/$NAME}"
 BIN_DST="$HOME/.local/bin/$NAME"
 CONF_DIR="$HOME/.config/$NAME"
 ENV_FILE="$CONF_DIR/backend.env"
@@ -76,6 +77,8 @@ if [[ ! -f $ENV_FILE ]]; then
       echo "SYNC_SECRET=$("$BIN_DST" gen-secret)"
       echo "# For local tools only (search, queueing actions). Never give this to Apps Script."
       echo "API_SECRET=$("$BIN_DST" gen-secret)"
+      echo "# Shared with the Apps Script Web App (optional fast bridge). Must differ from the others."
+      echo "BRIDGE_WEBAPP_SECRET=$("$BIN_DST" gen-secret)"
       echo "LISTEN_ADDR=127.0.0.1:8766"
       echo "# Workspace services to enable: all, or a list such as gmail,drive,docs,calendar"
       echo "ENABLED_SERVICES=all"
@@ -86,6 +89,9 @@ if [[ ! -f $ENV_FILE ]]; then
 fi
 chmod 600 "$ENV_FILE"
 
+# Helper command (gws-mcp-ctl status, apps-script, webapp, ...).
+ln -sfn "$REPO/deploy/gws-mcp-ctl" "$HOME/.local/bin/gws-mcp-ctl"
+
 # 3. systemd user unit.
 install -d -m 0755 "$UNIT_DIR"
 sed "s|@REPO@|$REPO|g" "$REPO/deploy/$UNIT" >"$UNIT_DIR/$UNIT.tmp"
@@ -94,6 +100,10 @@ systemctl --user daemon-reload
 systemctl --user enable "$UNIT" >/dev/null
 systemctl --user restart "$UNIT"
 
+if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]]; then
+  # Often allowed without sudo for your own user; otherwise print the fix.
+  loginctl --no-ask-password enable-linger "$USER" >/dev/null 2>&1 || true
+fi
 if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]]; then
   echo "WARNING: lingering is off, so the service will not start at boot until you log in." >&2
   echo "         Fix with: sudo loginctl enable-linger $USER" >&2

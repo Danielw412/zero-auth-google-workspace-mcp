@@ -2,6 +2,7 @@
 # Non-destructive checks of a running gws-mcp deployment. Writes nothing to the DB.
 #
 #   deploy/smoke-test.sh https://your-hostname
+#   gws-mcp-ctl status                  (same, with the URL saved by `gws-mcp-ctl apps-script`)
 set -uo pipefail
 
 PUBLIC="${1:-${PUBLIC_URL:-}}"
@@ -41,12 +42,16 @@ LOCAL="http://$(setting LISTEN_ADDR)"
 echo "Local ($SERVICE)"
 check "backend service enabled" enabled "$(systemctl --user is-enabled "$SERVICE" 2>/dev/null)"
 check "backend service active" active "$(systemctl --user is-active "$SERVICE" 2>/dev/null)"
-check "cloudflared service enabled" enabled "$(systemctl is-enabled cloudflared 2>/dev/null)"
-check "cloudflared service active" active "$(systemctl is-active cloudflared 2>/dev/null)"
 listen="$(ss -Htln "sport = :${LOCAL##*:}" | awk '{print $4}' | sort -u | tr '\n' ' ')"
 check "backend listens on loopback only" "${LOCAL#http://} " "$listen"
 check "local /healthz" 200 "$(status "$LOCAL/healthz" '')"
-check "cloudflared /ready (tunnel connected)" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:20241/ready)"
+if systemctl cat cloudflared.service >/dev/null 2>&1; then
+  check "cloudflared service enabled" enabled "$(systemctl is-enabled cloudflared 2>/dev/null)"
+  check "cloudflared service active" active "$(systemctl is-active cloudflared 2>/dev/null)"
+  check "cloudflared /ready (tunnel connected)" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:20241/ready)"
+else
+  echo "  cloudflared not installed (fine if another HTTPS proxy publishes the backend)"
+fi
 
 echo "MCP"
 MCP_ADDR="$(setting MCP_LISTEN_ADDR)"
@@ -98,7 +103,7 @@ else
 fi
 
 if [[ -z $PUBLIC ]]; then
-  echo "Public checks skipped (usage: $0 https://your-hostname)"
+  echo "Public checks skipped (run 'gws-mcp-ctl apps-script https://your-hostname' once, or pass the URL)"
 else
   echo "Public ($PUBLIC)"
   check "GET /healthz" 200 "$(status "$PUBLIC/healthz" '')"

@@ -1,5 +1,6 @@
 # Build output
 backend/bin/
+dist/
 
 # Data: the mail database and backups never go into Git
 data/

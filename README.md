@@ -1,332 +1,271 @@
-# Zero-Auth Google Workspace MCP (`gws-mcp`)
+# Zero-Auth Google Workspace MCP
 
-A self-hosted, **zero-OAuth** Model Context Protocol (MCP) server for Google
-Workspace — designed for personal and restricted school/enterprise Google
-accounts where creating Google Cloud OAuth apps is blocked or inconvenient.
+[![Release](https://img.shields.io/github/v/release/Danielw412/zero-auth-google-workspace-mcp)](https://github.com/Danielw412/zero-auth-google-workspace-mcp/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Instead of storing Google OAuth tokens or GCP credentials on your server, a
-small **Google Apps Script** project runs inside your Google account and does
-every Google call with your own authorization; a single lightweight Go binary
-(`gws-mcp`) on your Linux server serves the MCP tools.
+Give AI assistants such as Claude, ChatGPT, Codex and Cursor access to your
+**Gmail, Drive, Docs, Sheets, Slides, Forms, Calendar, Tasks and Contacts**
+without creating a Google Cloud project, an OAuth client or an API key.
 
-| Service | What the tools do |
+It is made for accounts where the usual Google connectors are not an option,
+such as school or work accounts that cannot create OAuth apps, and it works
+just as well with a personal Gmail account. A small Google Apps Script runs
+inside your own Google account and does every Google call. A single Go binary
+on your Linux server serves the [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP) tools. **No Google credentials are ever stored on the server.**
+
+> Running this needs only what any account owner can do: create an Apps
+> Script project and authorize it. If your school or employer has rules about
+> connecting AI tools to your account, follow them.
+
+## How it works
+
+```
+                 your Google account                        your Linux server
+ ┌──────────────────────────────────────────┐        ┌───────────────────────────────┐
+ │ Gmail, Drive, Docs, Sheets, Calendar, ...│        │  gws-mcp                       │
+ │        ▲                                 │ HTTPS  │   :8766 sync API ◀── tunnel    │
+ │        │ your own authorization          │───────▶│   :8767 MCP (local only)       │
+ │  Apps Script (gws-mcp.gs)                │        │   SQLite: synced mail index    │
+ │  runs every minute + on demand           │        └───────────────▲───────────────┘
+ └──────────────────────────────────────────┘                        │ MCP
+                                                       Claude Code, Codex, Cursor,
+                                                       ChatGPT (via OpenAI tunnel)
+```
+
+* **Apps Script** syncs your mail to the server every minute and performs
+  every Drive/Docs/Calendar/... request the server asks for, using your own
+  authorization. Google tokens never leave Google.
+* **gws-mcp** keeps a full-text index of your mail for instant search, queues
+  outgoing actions (sending mail waits 60 seconds so you can cancel it), and
+  serves 110 MCP tools on `127.0.0.1` only.
+* Apps Script reaches the server through a public HTTPS address (a free
+  Cloudflare Tunnel is the easy way). Only the sync API is exposed; the MCP
+  endpoint never is.
+
+More detail: [docs/architecture.md](docs/architecture.md).
+
+## What you need
+
+* A **Linux server that stays on**, with systemd, on amd64 or arm64: a small
+  VPS, a home server or a Raspberry Pi. It typically uses 20 to 50 MB of memory.
+* A **Google account** that can open [script.google.com](https://script.google.com).
+* A **public HTTPS address** for the server. The guide uses a free
+  [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/),
+  which needs a domain on Cloudflare. [Tailscale Funnel or your own reverse
+  proxy](docs/public-url.md#other-options) work too.
+* An **MCP client**: Claude Code, Codex, Cursor, VS Code, ChatGPT, ...
+
+## Quick start
+
+Setup takes about 15 minutes. Run the server commands as your normal user, not root.
+
+### 1. Install the server
+
+```bash
+curl -fsSL https://github.com/Danielw412/zero-auth-google-workspace-mcp/releases/latest/download/install.sh | bash
+```
+
+This downloads the latest release, checks its checksum, creates random
+secrets, and starts `gws-mcp` as a systemd user service. It also installs
+`gws-mcp-ctl`, the helper used in the next steps. (Optional, for reading PDF
+attachments: `sudo apt install poppler-utils bubblewrap`.)
+
+### 2. Give the server a public HTTPS address
+
+With a domain on Cloudflare:
+
+1. In the [Cloudflare dashboard](https://dash.cloudflare.com), open
+   **Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared**, name
+   it (for example `gws-mcp`) and copy the install command it shows.
+2. On the server, run the command below and paste what you copied when asked:
+   ```bash
+   gws-mcp-ctl cloudflared
+   ```
+3. Back in the dashboard, add a **public hostname**, for example
+   `mcp.example.com`, with service **HTTP** and URL **`localhost:8766`**.
+
+Step by step, and other options: [docs/public-url.md](docs/public-url.md).
+
+### 3. Connect your Google account
+
+1. Download **`gws-mcp.gs`** and **`appsscript.json`** from the
+   [latest release](https://github.com/Danielw412/zero-auth-google-workspace-mcp/releases/latest).
+2. Open [script.google.com](https://script.google.com) → **New project**.
+3. ⚙️ **Project Settings** → tick **Show "appsscript.json" manifest file in
+   editor**. Back in the **Editor**, replace everything in `appsscript.json`
+   with the downloaded file, and everything in `Code.gs` with `gws-mcp.gs`.
+4. On the server, print your settings:
+   ```bash
+   gws-mcp-ctl apps-script https://mcp.example.com
+   ```
+   Copy the `var SETUP = { ... };` lines it prints over the `SETUP` block at
+   the top of `Code.gs`.
+5. Press **Ctrl+S**, pick **`setup`** in the function menu next to **▶ Run**,
+   and click **Run**.
+6. Google asks for permission. Because the script is your own, it shows
+   *"Google hasn't verified this app"*: click **Advanced → Go to (your project) →
+   Allow**.
+
+The log should end with **`Setup complete`**. Gmail starts syncing within a
+minute, beginning with the last 30 days. If a step fails, the log says why; see
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
+### 4. Connect your AI app
+
+```bash
+gws-mcp-ctl clients
+```
+
+prints the exact configuration for Claude Code, Codex, Cursor and VS Code. For
+Claude Code, for example:
+
+```bash
+claude mcp add --transport http --scope user google-workspace http://127.0.0.1:8767/mcp
+```
+
+The MCP endpoint only listens on the server itself. To use it from your laptop
+(Windows, macOS or Linux), forward it over SSH, or connect ChatGPT through
+OpenAI's Secure MCP Tunnel: [docs/clients.md](docs/clients.md).
+
+### 5. Check
+
+```bash
+gws-mcp-ctl status
+```
+
+Every line should say `ok`. Then ask your assistant *"What are my five newest emails?"*
+
+### Optional: fast mode
+
+Without more setup, Drive, Docs, Calendar and attachment requests wait for the
+next one-minute Apps Script run. To answer them in a few seconds instead,
+deploy the script as a Web App:
+
+1. In Apps Script: **Deploy → New deployment → ⚙️ → Web app**, with
+   **Execute as: Me** and **Who has access: Anyone**. Click **Deploy** and copy the
+   URL ending in `/exec`.
+2. On the server:
+   ```bash
+   gws-mcp-ctl webapp https://script.google.com/macros/s/.../exec
+   ```
+
+"Anyone" only lets requests in; each one must carry a signature made with a
+secret only your server and your script know. Some school accounts do not
+offer "Anyone"; then skip this, everything still works. Details:
+[docs/architecture.md](docs/architecture.md#on-demand-bridge-web-app-or-relay).
+
+## What your assistant can do
+
+| Service | Tools |
 | --- | --- |
-| **Gmail** | Full-text search over a synced local copy, threads, attachments (PDF/Word/image to text), send/reply/forward with a cancel window, scheduled send, drafts, labels, archive/trash, filters, label management, vacation responder |
-| **Drive** | Search, list folders and shared drives, read any file as text (Docs as Markdown, PDFs, Word, images), upload, import to Docs/Sheets/Slides, copy, move, rename, trash, sharing and permissions |
-| **Docs** | Read as text or Markdown, structure and tables with indices, create, insert/format text, find & replace, tables, images, headers/footers, tabs, PDF export, comments |
-| **Sheets** | Read/write ranges, formulas, notes, formatting, conditional formatting, tabs, tables, named ranges, row/column sizing, comments |
-| **Slides** | Deck digest, slide text and element markup, render slides to images, batch updates, comments |
-| **Forms** | Create forms, add/edit/move questions, quiz settings, publish settings, read responses |
-| **Calendar** | Calendars, events (all-day, recurring, Meet, attendees, RSVP), free/busy, out of office, focus time, sharing |
-| **Tasks** | Task lists and tasks with subtasks, due dates, moves |
-| **Contacts** | Search contacts, "other contacts" and the Workspace directory; create, update and group contacts |
+| **Gmail** | Instant full-text search with Gmail operators, read emails and threads, attachments as text or images (PDF, Word, images), send, reply and forward with a cancel window, scheduled send, drafts, labels, archive, trash, filters, vacation responder |
+| **Drive** | Search, list folders and shared drives, read any file as text, upload, import to Docs/Sheets/Slides, copy, move, rename, trash, sharing |
+| **Docs** | Read as text or Markdown, create, insert and format text, find and replace, tables, images, headers and footers, comments, PDF export |
+| **Sheets** | Read and write ranges, formulas, formatting, conditional formatting, tabs, tables, comments |
+| **Slides** | Read decks, render slides to images, batch updates, comments |
+| **Forms** | Create and edit forms and quizzes, read responses |
+| **Calendar** | Calendars, events (recurring, Meet links, attendees), free/busy, out of office, focus time |
+| **Tasks** | Task lists and tasks with subtasks and due dates |
+| **Contacts** | Search contacts and the Workspace directory, create and edit contacts and groups |
 
-That is 110 MCP tools. Run `gws-mcp tools` to list them with the current
-settings ([docs/tools.md](docs/tools.md) has the full list); `TOOL_TIER=core`
-keeps the 50 essential ones and `extended` 80.
-
-```
- Google Workspace ──▶ Google Apps Script ──HTTPS──▶ Cloudflare edge ──Tunnel──▶ cloudflared ──▶ gws-mcp :8766 ──▶ SQLite
- (Gmail, Drive, Docs, (Core.gs, Gmail.gs,            (TLS, public               (outbound-only   (sync & bridge)   ~/.local/state/
-  Sheets, Slides,      Workspace.gs, Forms.gs:       hostname)                  connection)            │          gws-mcp/workspace.db
-  Calendar, ...)       1-min trigger + Web App)                                                  same process
- AI Clients / ChatGPT ──▶ OpenAI Secure MCP Tunnel (or local MCP client) ──────────────────────▶ gws-mcp :8767
-                          (tunnel-client, outbound-only)                                          (MCP endpoint)
-```
-
-* **Zero Google credentials on the server:** Apps Script (`apps-script/`) is
-  the only component that touches Google. For Drive, Docs, Sheets, Slides,
-  Calendar, Tasks and Contacts the backend sends a signed description of a
-  REST call; `Workspace.gs` performs it with `ScriptApp.getOAuthToken()` against
-  an allowlist of Google API hosts and returns the answer. Gmail is synced into
-  SQLite for instant full-text search.
-* **Modular Go backend (`backend/`):** one Go binary (`gws-mcp`, loopback
-  only, one external dependency: `mattn/go-sqlite3`). Core packages handle
-  SQLite, the outbound action queue, HMAC-signed web app / poll-relay RPC,
-  sandboxed in-memory file conversion (`poppler-utils` + `bwrap`), HTTP auth,
-  and MCP Streamable HTTP; each Google product is a service package.
-* **Safety:** `MCP_ALLOW_WRITE=false` hides every tool that changes data,
-  `TOOL_TIER` trims the tool list, sending mail has a cancel window, and all
-  retrieved content is marked as untrusted data for the model.
-* **Tiny footprint:** only `gws-mcp` (systemd user service), `cloudflared`, and
-  optionally `tunnel-client` (for ChatGPT). No Docker, Node, Chromium, Redis, or
-  external database server.
-
-### Not available
-
-These parts of the Python `google_workspace_mcp` server need things a
-zero-OAuth Apps Script bridge cannot provide:
-
-* **Google Chat**: the Chat API only works for a configured Chat app in a
-  standard Google Cloud project.
-* **Apps Script project management** (`get_script_project`, deployments, ...):
-  the Apps Script API must be enabled in a standard Cloud project and in the
-  user's Apps Script settings.
-* **Programmable Search** (`search_custom`): needs a Cloud API key and a search
-  engine ID.
-* **Drive upload sessions** (`return_upload_url`) and reading local server
-  files (`file_path`): uploads go through Apps Script instead, about 6 MB when
-  the content is sent inline and up to 49 MB from a public https URL.
-
----
-
-## Project layout
-
-```
-apps-script/
-  appsscript.json           Manifest (advanced services that enable the REST APIs, OAuth scopes)
-  Core.gs                   Shared bridge runtime (syncTick, action journal, signed v1/v2 RPC, relay)
-  Gmail.gs                  Gmail module (sync, drafts, actions, attachments)
-  Workspace.gs              Google REST bridge ("api.request") for Drive/Docs/Sheets/Slides/Calendar/Tasks/People/Gmail settings
-  Forms.gs                  Google Forms on FormApp
-  README.md                 Apps Script installation & Web App setup
-backend/
-  cmd/gws-mcp/              CLI entrypoint (serve, tools, backup, gen-secret, version)
-  internal/
-    config/                 Environment configuration & legacy env/path fallbacks
-    store/                  SQLite pool, core migrations, per-service migrations, action queue
-    bridge/                 Apps Script on-demand transport (signed Web App + poll relay, v1 & v2 RPC)
-    gapi/                   Google REST client over the bridge (+ gapitest fake for tests)
-    workspace/              Shared kit for REST services: tool tiers & write gating, paging, Drive helpers, comments
-    convert/                In-memory file conversion (PDF via bwrap+poppler, DOCX, text/CSV, images)
-    mcp/                    Stateless Streamable HTTP MCP server, tool/resource/instructions registry
-    server/                 Core HTTP host, auth/Cloudflare guards, Service & ActionHandler interfaces
-    services/
-      gmail/                Gmail (SQLite FTS5 sync, MCP tools, attachments, filters/labels/vacation)
-      drive/ docs/ sheets/ slides/ forms/ calendar/ tasks/ contacts/
-docs/
-  adding-a-service.md       Developer guide for adding another Google service
-  tools.md                  Every MCP tool (generated with `gws-mcp tools`)
-deploy/
-  gws-mcp.service           systemd user unit for the backend
-  gws-mcp-chatgpt.service   systemd user unit for OpenAI Secure MCP Tunnel
-  cloudflared.service       systemd unit for Cloudflare Tunnel
-  install-backend.sh        Build/install/restart gws-mcp (auto-migrates legacy school-email-sync)
-  install-chatgpt-tunnel.sh Configure tunnel-client and start gws-mcp-chatgpt.service
-  install-cloudflared.sh    Install cloudflared and connect the tunnel (sudo)
-  smoke-test.sh             Non-destructive checks of a running deployment
-  backup.sh                 Consistent compressed DB snapshot with rotation
-tests/apps-script/          Runs apps-script/*.gs under Node: unit tests with fake Google APIs, and
-                            end-to-end tests against a real gws-mcp binary
-.env.example                Backend environment variables reference
-Makefile                    build / test / install
-```
-
-Runtime files outside the repository (never committed):
-
-| Path | Contents | Mode |
-| --- | --- | --- |
-| `~/.config/gws-mcp/backend.env` | `SYNC_SECRET`, `API_SECRET`, `LISTEN_ADDR`, `ENABLED_SERVICES`, optional `BRIDGE_WEBAPP_URL` / `BRIDGE_WEBAPP_SECRET` | 0600 |
-| `~/.local/state/gws-mcp/workspace.db` (+ `-wal`, `-shm`) | SQLite database | 0600, dir 0700 |
-| `~/.local/bin/gws-mcp` | Installed binary | 0755 |
-| `~/.config/systemd/user/gws-mcp.service` | Backend user service | |
-| `/etc/cloudflared/school-email-sync.env` | `TUNNEL_TOKEN` | root 0600 |
-| `/etc/systemd/system/cloudflared.service` | Cloudflare tunnel unit | |
-| `~/.config/gws-mcp/chatgpt-tunnel.env` | `CONTROL_PLANE_API_KEY` (OpenAI runtime key) | 0600 |
-| `~/.config/tunnel-client/gws-mcp.yaml` | `tunnel-client` profile | 0600 |
-| `~/.config/systemd/user/gws-mcp-chatgpt.service` | ChatGPT tunnel user service | |
-
----
-
-## Setup
-
-Requirements on the Linux server: `golang-go` (1.22+), `gcc` (cgo for SQLite),
-`curl`, and user lingering (`loginctl enable-linger $USER`). For reading PDF
-attachments/files: `poppler-utils` and `bubblewrap`. Node 18+ is only needed to
-run the Apps Script test suite.
-
-```bash
-make test        # Go tests across all packages + Apps Script scenario tests
-make install     # build gws-mcp, install binary, create/migrate secrets & DB, start user service
-sudo deploy/install-cloudflared.sh   # once: installs cloudflared, asks for tunnel token
-deploy/smoke-test.sh https://<your-hostname>
-```
-
-Show the `SYNC_SECRET` needed by Apps Script:
-
-```bash
-grep '^SYNC_SECRET=' ~/.config/gws-mcp/backend.env
-```
-
-Then follow [apps-script/README.md](apps-script/README.md) to set up `Core.gs`,
-`Gmail.gs`, `Workspace.gs` and `Forms.gs` in Google Apps Script, accept the
-permissions, and run `testWorkspaceApis` to check that every API answers.
-
-`ENABLED_SERVICES` (default `all`) picks the services, and `TOOL_TIER`
-(`core`, `extended`, `complete`) how many of their tools are listed (the
-original Gmail tools are always listed); clients that cope badly with long tool
-lists work well with `TOOL_TIER=core`.
-
-### Upgrading from `school-email-sync`
-
-`make install` handles upgrading an existing `school-email-sync` installation
-automatically:
-
-* Copies `~/.config/school-email-sync/backend.env` → `~/.config/gws-mcp/backend.env`
-  (legacy env vars `ATTACHMENT_FETCH_URL`, `ATTACHMENT_FETCH_SECRET`, and
-  `MCP_ALLOW_SEND` continue to work).
-* Stops and disables `school-email-sync.service`, copies `mail.db` →
-  `~/.local/state/gws-mcp/workspace.db`, and automatically migrates schema v4 → v5
-  in place with zero data loss.
-* Existing HTTP routes, MCP tool names, and Apps Script Script Properties remain
-  backward-compatible. When updating Apps Script, split `Code.gs` into `Core.gs`
-  and `Gmail.gs` (see [apps-script/README.md](apps-script/README.md#upgrading-from-codegs-v1x)),
-  add `Workspace.gs` and `Forms.gs`, paste the new `appsscript.json`, accept the
-  new permissions, and publish a new web app version.
-* All services are enabled unless `backend.env` sets `ENABLED_SERVICES`; an
-  older file with `ENABLED_SERVICES=gmail` keeps only Gmail until you change it
-  to `all`.
-* Re-run `deploy/install-chatgpt-tunnel.sh` (it automatically reuses your
-  existing tunnel ID and OpenAI runtime key) and click **Refresh** on the
-  connector in ChatGPT.
-
----
-
-## MCP Endpoint & Tools
-
-The backend serves the [Model Context Protocol](https://modelcontextprotocol.io)
-(Streamable HTTP, stateless JSON) at `http://127.0.0.1:8767/mcp`. It is loopback
-only, rejects non-loopback `Host`/`Origin` headers (DNS-rebinding guard), and is
-never routed through Cloudflare.
-
-Connect it to:
-* **ChatGPT** via OpenAI's Secure MCP Tunnel (`deploy/install-chatgpt-tunnel.sh --tunnel-id tunnel_...`), or
-* **Local MCP clients** (Claude Code, Codex, Cursor, etc.) directly at `http://127.0.0.1:8767/mcp`.
-
-### Gmail tools
-
-| Tool | Kind | What it does |
-| --- | --- | --- |
-| `search_emails` | read | Search or list mail, newest first, with Gmail-style operators (`from:`, `to:`, `subject:`, `label:`, `category:`, `filename:`, `is:`, `in:`, `has:attachment`, `after:`/`before:`, `newer_than:`/`older_than:`, `"phrase"`, `a OR b`, `word*`, and `-` exclusions) |
-| `get_email` | read | Read one email: headers, labels, attachments metadata, plain-text body |
-| `get_emails` | read | Read up to 25 emails in one call |
-| `get_thread` | read | Read a full conversation, oldest first, with each message's attachments |
-| `get_attachment` | read | Download one attachment on demand through Apps Script and return text (PDF, `.docx`, text/CSV/HTML) or image (PNG/JPEG/GIF/WebP); never stored on disk |
-| `search`, `fetch` | read | OpenAI deep-research compatible search/fetch tools |
-| `list_labels` | read | List mailbox labels with total and unread counts |
-| `list_drafts`, `get_draft` | read | Browse and read Gmail's **Drafts** folder |
-| `mailbox_status` | read | Sync health, counts, stored date range, bridge mode, outgoing queue |
-| `list_outgoing` | read | Inspect queued outbound actions and their status |
-| `send_email` | write | Queue a new email (supports `send_at` scheduling and `attachments` from synced mail) |
-| `reply_to_email` | write | Queue a reply or reply-all in an existing Gmail thread |
-| `forward_email` | write | Forward an email with its attachments and optional note (or `as_draft`) |
-| `create_draft` | write | Save a new draft or draft reply in Gmail's Drafts folder without sending |
-| `update_draft` | write | Edit a draft's recipients, subject, body, or attachments (optimistically checked against Gmail edits) |
-| `send_draft` | write | Send an existing draft (supports `send_at` scheduling) |
-| `delete_draft` | write | Permanently delete a draft (after the cancel window) |
-| `update_emails` | write | Mark read/unread, star, mark important, archive/unarchive, add/remove labels, trash/untrash (up to 100 targets) |
-| `cancel_email` | write | Cancel any queued pending action before Apps Script performs it |
-| `list_gmail_filters` | read | List Gmail filters with label names (live through Apps Script) |
-| `manage_gmail_filter` | write | Create, update, delete filters, or apply one to existing mail (with dry run) |
-| `manage_gmail_label` | write | Create, rename/recolor or delete labels |
-| `manage_vacation_responder` | write | Read or set the vacation auto-reply |
-
-### Drive, Docs, Sheets, Slides, Forms, Calendar, Tasks and Contacts tools
-
-These tools call Google live through Apps Script (nothing is stored on the
-server). Tool names and arguments follow the Python
+That is 110 tools; [docs/tools.md](docs/tools.md) lists them all. Tool names
+and arguments follow the popular Python
 [google_workspace_mcp](https://github.com/taylorwilsdon/google_workspace_mcp)
-server, so prompts written for it carry over. See [docs/tools.md](docs/tools.md)
-for every tool, or run `gws-mcp tools`.
+server, so prompts written for it carry over.
 
-Speed depends on the bridge: with the Web App deployed a call takes a few
-seconds; in relay mode it waits for the next 1-minute trigger, and a tool that
-times out asks the model to retry (writes are never performed twice: a retry
-with the same arguments collects the earlier result).
+Too many tools for your client? `gws-mcp-ctl set TOOL_TIER=core` keeps the 50
+most useful ones (`extended`: 80). Only want some services?
+`gws-mcp-ctl set ENABLED_SERVICES=gmail,drive,calendar`.
 
-Built-in safety:
-* Write tools are annotated as non-read-only; `MCP_ALLOW_WRITE=false` (or legacy
-  `MCP_ALLOW_SEND=false`) hides all write tools for read-only access.
-* Outbound sends and draft deletions wait `MCP_SEND_DELAY_SECONDS` (default 60 s)
-  before Apps Script executes them so mistakes can be cancelled.
-* `update_emails` applies optimistically to the local index and rolls back
-  automatically if cancelled or permanently failed.
-* All retrieved Workspace content is explicitly marked as untrusted data in MCP
-  server instructions.
-* Binary attachments are also available as MCP resources
-  (`gmail-attachment://{message_id}/{attachment_id}`) for clients that support
-  MCP resources.
+## Safety and privacy
 
----
+* **Your data stays yours.** Mail is indexed in a SQLite file on your server
+  (mode 0600). Drive, Docs, Calendar and other content is fetched live and not
+  stored. Nothing is sent anywhere else.
+* **No Google credentials on the server.** The server holds three random
+  secrets: one shared with Apps Script, one for the optional Web App, and one
+  for local tools. None of them can be used to sign in to Google.
+* **Read-only mode:** `gws-mcp-ctl set MCP_ALLOW_WRITE=false` hides every tool
+  that changes anything.
+* **Undo window:** sent mail and deleted drafts wait 60 seconds
+  (`MCP_SEND_DELAY_SECONDS`) and can be cancelled with `cancel_email`.
+* **Prompt-injection hygiene:** every email and file is marked to the model as
+  untrusted data, not instructions.
+* **Small attack surface:** loopback-only listeners, the MCP endpoint is never
+  published, the public sync API needs a 256-bit secret, PDF conversion runs in
+  a network-less `bubblewrap` sandbox, and the service runs sandboxed under
+  systemd.
 
-## On-Demand Bridge: Web App vs. Relay
+The script asks for broad Google permissions so all tools work. To grant less,
+remove scopes from `appsscript.json` and the matching services from
+`ENABLED_SERVICES` ([docs/configuration.md](docs/configuration.md#google-permissions)).
 
-Because Google credentials exist only inside Apps Script, on-demand operations
-(Gmail attachments via v1 protocol, and future Drive/Docs/Slides reads via v2
-RPC) use one of two modes chosen by `BRIDGE_WEBAPP_URL` (legacy:
-`ATTACHMENT_FETCH_URL`):
+## Everyday use
 
-* **Web App (recommended, ~2–5 s):** HMAC-SHA256 signed POST to Apps Script's
-  `/exec` deployment with timestamp window (2 min), nonce replay cache (10 min),
-  and signed response verification (status, payload, MIME type and file name).
-  The nonce check uses Apps Script's `CacheService`, which has no atomic
-  check-and-set, so two copies of one signed request arriving at the same
-  moment could both run; that needs someone who captured a request in transit
-  (it travels only over TLS to Google) within its 2-minute window.
-* **Relay (zero extra deployment, ~1 min):** Requests ride along on Apps Script's
-  1-minute `POST /v1/actions/poll` and responses post back over `SYNC_SECRET`
-  (`/v1/attachments/relay/{id}` and `/v1/rpc/relay/{id}`). Ideal when a school
-  Workspace admin blocks anonymous Web App deployments.
+| Command | What it does |
+| --- | --- |
+| `gws-mcp-ctl status` | Check the service, tunnel, MCP endpoint and public URL |
+| `gws-mcp-ctl logs` | Follow the server log |
+| `gws-mcp-ctl set KEY=VALUE` | Change a setting and restart (rolls back if the server will not start) |
+| `gws-mcp-ctl backup` | Compressed database snapshot to `~/backups/gws-mcp` |
+| `gws-mcp-ctl update` | Install the latest release |
+| `gws-mcp-ctl clients` | Show MCP client configuration |
 
-Writes are never performed twice by the bridge itself: a claimed relay
-request is not offered again, an identical retry collects the earlier result
-(kept 5 minutes), and a write tool that made several calls and ended with an
-unknown outcome refuses the first identical retry and asks the model to check
-the current state first.
+Useful functions in the Apps Script editor (pick one, then **Run**):
+`showStatus`, `startBackfill` (import older mail, 365 days by default),
+`runFullSyncNow`, `removeTrigger` (pause) and `installTrigger` (resume).
 
-PDF conversion (`pdftotext` / `pdftoppm`) runs in memory via stdin/stdout inside
-a `bubblewrap` (`bwrap`) sandbox with no network, no home directory, and raised
-`oom_score_adj`.
-
----
-
-## Core & Gmail HTTP API
-
-All bodies are JSON with `Authorization: Bearer <secret>`. Local client routes
-refuse requests arriving through Cloudflare (`Cf-*` / `X-Forwarded-For`) unless
-`ALLOW_REMOTE_CLIENT_API=true`.
-
-| Endpoint | Role | Purpose |
-| --- | --- | --- |
-| `GET /healthz` | public | `{"ok":true}` when SQLite answers |
-| `GET /v1/sync/ping` | SYNC | Auth check, version, enabled `services`, `serverTime` |
-| `POST /v1/actions/poll` | SYNC | Claim ready actions across all services (+ relay requests) |
-| `POST /v1/actions/{id}/complete` | SYNC | Mark an action done (idempotent) |
-| `POST /v1/actions/{id}/fail` | SYNC | Report failure (retryable → exponential backoff) |
-| `POST /v1/attachments/relay/{id}` | SYNC | Deliver relayed Gmail attachment |
-| `POST /v1/rpc/relay/{id}` | SYNC | Deliver relayed generic v2 Workspace RPC result |
-| `POST /v1/actions` | API (local) | Queue an outbound action for any registered service |
-| `GET /v1/actions[?service=&status=]` | API (local) | Inspect queued actions |
-| `GET /v1/actions/{id}`, `POST /v1/actions/{id}/cancel` | API (local) | Read or cancel a pending action |
-| `POST /v1/sync/{messages,message,known,state,labels,drafts,attachments}` | SYNC | Gmail sync ingestion endpoints |
-| `GET /v1/messages`, `GET /v1/messages/{id}`, `GET /v1/threads/{id}`, `GET /v1/stats` | API (local) | Gmail local query endpoints |
-
----
-
-## Service management & Backup
+## Updating
 
 ```bash
-systemctl --user status gws-mcp             # backend
-systemctl --user restart gws-mcp
-journalctl --user -u gws-mcp -f             # logs
-
-systemctl --user status gws-mcp-chatgpt     # OpenAI Secure MCP Tunnel
-systemctl status cloudflared                # Cloudflare Tunnel
-
-deploy/backup.sh                            # consistent VACUUM INTO snapshot -> ~/backups/gws-mcp/
-deploy/smoke-test.sh https://<hostname>     # non-destructive deployment verification
+gws-mcp-ctl update
 ```
 
----
+Settings, secrets and the mail database are kept. When the release notes say
+the Apps Script changed, paste the new `gws-mcp.gs` over the old one (leave its
+`SETUP` block empty: your settings are already saved in the project) and, if you
+use fast mode, publish a new Web App version (**Deploy → Manage deployments →
+Edit → Version: New version**).
 
-## Development
+## Uninstalling
 
 ```bash
-make test               # all Go package tests + Apps Script Node scenario tests
-make test-go            # Go unit & HTTP/MCP tests across all internal packages
-make test-apps-script   # apps-script/*.gs under Node with fake Google APIs vs real gws-mcp
-VERBOSE=1 make test-apps-script
+systemctl --user disable --now gws-mcp gws-mcp-chatgpt 2>/dev/null
+rm -f ~/.local/bin/gws-mcp ~/.local/bin/gws-mcp-ctl ~/.config/systemd/user/gws-mcp*.service
+rm -rf ~/.local/share/gws-mcp ~/.config/gws-mcp ~/.local/state/gws-mcp   # settings and mail index
+sudo systemctl disable --now cloudflared && sudo rm -f /etc/systemd/system/cloudflared.service /etc/cloudflared/gws-mcp.env
 ```
 
-Ready to add Google Drive, Docs, Slides, Sheets, or Calendar? Start with
-[docs/adding-a-service.md](docs/adding-a-service.md).
+In Apps Script, run `removeTrigger` and delete the project; then remove its
+access at [myaccount.google.com/connections](https://myaccount.google.com/connections).
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [docs/public-url.md](docs/public-url.md) | Cloudflare Tunnel step by step, Tailscale Funnel, your own reverse proxy |
+| [apps-script/README.md](apps-script/README.md) | The Apps Script side: setup, helper functions, Web App, updating |
+| [docs/clients.md](docs/clients.md) | Claude Code, Codex, Cursor, VS Code, Claude Desktop, ChatGPT, remote computers |
+| [docs/configuration.md](docs/configuration.md) | Every setting, Google permissions, file locations |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
+| [docs/architecture.md](docs/architecture.md) | Design, security model, sync and bridge protocols, HTTP API |
+| [docs/tools.md](docs/tools.md) | Every MCP tool |
+| [docs/development.md](docs/development.md) | Building from source, tests, releases |
+| [docs/adding-a-service.md](docs/adding-a-service.md) | Adding another Google service |
+
+## Limitations
+
+* The server runs on **Linux with systemd**. MCP clients can run anywhere.
+* Without fast mode, on-demand requests take up to about a minute.
+* Apps Script has daily quotas. Workspace accounts have generous limits;
+  busy personal accounts can occasionally hit the daily trigger runtime limit
+  ([troubleshooting](docs/troubleshooting.md#apps-script-quotas)).
+* Not available, because they need a standard Google Cloud project: Google
+  Chat, managing Apps Script projects, Programmable Search, and resumable Drive
+  upload URLs. Uploads go through Apps Script: about 6 MB inline, up to 49 MB
+  from a public URL.
+
+## License
+
+[MIT](LICENSE)

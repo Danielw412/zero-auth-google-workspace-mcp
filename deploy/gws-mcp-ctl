@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# gws-mcp-ctl: day-to-day helper for a gws-mcp installation.
+# Run `gws-mcp-ctl help` for the commands.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HOME_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+CONF_DIR="$HOME/.config/gws-mcp"
+ENV_FILE="$CONF_DIR/backend.env"
+BIN="$HOME/.local/bin/gws-mcp"
+UNIT=gws-mcp.service
+REPO_URL="https://github.com/Danielw412/zero-auth-google-workspace-mcp"
+
+usage() {
+  cat <<'EOF'
+usage: gws-mcp-ctl <command>
+
+Setup
+  apps-script [https://HOST]   print the SETUP block to paste into Apps Script
+  webapp https://script.google.com/macros/s/.../exec
+                               use the Apps Script Web App for fast calls (optional)
+  cloudflared                  connect this server to a Cloudflare Tunnel (asks for sudo)
+  clients                      show how to connect Claude Code, Codex, Cursor, VS Code, ...
+  chatgpt --tunnel-id ID       connect ChatGPT through an OpenAI Secure MCP Tunnel
+
+Everyday
+  status                       check that everything is running and reachable
+  set KEY=VALUE                change a setting in backend.env and restart
+  logs                         follow the server log
+  restart                      restart the server
+  backup [DIR]                 write a compressed database snapshot (default ~/backups/gws-mcp)
+  update [vX.Y.Z]              install the latest (or given) release
+  version                      print the installed version
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+need_env() { [[ -r $ENV_FILE ]] || die "$ENV_FILE not found; install gws-mcp first ($REPO_URL#quick-start)"; }
+setting() { sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1; }
+
+# set_setting KEY VALUE: replaces or appends KEY=VALUE, keeping the file 0600.
+set_setting() {
+  local key=$1 value=$2
+  (
+    umask 077
+    K="$key" V="$value" awk '
+      BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+      index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next }
+      { print }
+      END { if (!done) print k "=" v }
+    ' "$ENV_FILE" >"$ENV_FILE.tmp"
+    mv -f "$ENV_FILE.tmp" "$ENV_FILE"
+  )
+  chmod 600 "$ENV_FILE"
+}
+
+restart_checked() {
+  systemctl --user restart "$UNIT"
+  local addr
+  addr="$(setting LISTEN_ADDR)"
+  addr="${addr:-127.0.0.1:8766}"
+  if curl -fs --retry 15 --retry-delay 1 --retry-connrefused --max-time 2 "http://$addr/healthz" >/dev/null; then
+    echo "gws-mcp restarted and healthy."
+    return 0
+  fi
+  echo "gws-mcp did not become healthy; recent log:" >&2
+  journalctl --user -u "$UNIT" -n 20 --no-pager -o cat >&2 || true
+  return 1
+}
+
+# Applies KEY=VALUE pairs, restarts, and rolls back if the server will not start.
+apply_settings() {
+  need_env
+  cp -p "$ENV_FILE" "$ENV_FILE.bak"
+  local pair
+  for pair in "$@"; do set_setting "${pair%%=*}" "${pair#*=}"; done
+  if restart_checked; then
+    rm -f "$ENV_FILE.bak"
+  else
+    echo "Restoring the previous settings." >&2
+    mv -f "$ENV_FILE.bak" "$ENV_FILE"
+    systemctl --user restart "$UNIT" || true
+    exit 1
+  fi
+}
+
+normalize_url() {
+  local u=${1%/}
+  [[ $u =~ ^https://[^/[:space:]]+$ ]] || die "the public URL must look like https://mcp.example.com (https, no path); got '$1'"
+  printf '%s' "$u"
+}
+
+cmd_apps_script() {
+  need_env
+  local url=${1:-$(setting PUBLIC_URL)}
+  [[ -n $url ]] || die "pass your public URL: gws-mcp-ctl apps-script https://mcp.example.com (see docs/public-url.md)"
+  url="$(normalize_url "$url")"
+  [[ $url == "$(setting PUBLIC_URL)" ]] || set_setting PUBLIC_URL "$url"
+
+  local bridge
+  bridge="$(setting BRIDGE_WEBAPP_SECRET)"
+  [[ -n $bridge ]] || bridge="$(setting ATTACHMENT_FETCH_SECRET)"
+  if [[ -z $bridge ]]; then
+    bridge="$("$BIN" gen-secret)"
+    set_setting BRIDGE_WEBAPP_SECRET "$bridge"
+  fi
+
+  if ! curl -fsS --max-time 10 -o /dev/null "$url/healthz" 2>/dev/null; then
+    echo "WARNING: $url/healthz is not reachable from here, so Apps Script will not reach it either." >&2
+    echo "         Set up the public URL first: $REPO_URL/blob/main/docs/public-url.md" >&2
+    echo >&2
+  fi
+
+  cat <<EOF
+Copy these lines over the SETUP block at the top of gws-mcp.gs in Apps Script,
+save (Ctrl+S), choose "setup" in the function menu, and click Run.
+Keep them private: they let Apps Script talk to your server.
+
+var SETUP = {
+  BACKEND_URL: '$url',
+  SYNC_SECRET: '$(setting SYNC_SECRET)',
+  BRIDGE_WEBAPP_SECRET: '$bridge'
+};
+EOF
+}
+
+cmd_webapp() {
+  local url=${1:-}
+  [[ $url =~ ^https://script\.google\.com/(a/[^/]+/)?macros/s/[A-Za-z0-9_-]+/exec$ ]] ||
+    die "pass the Web App URL from Apps Script (Deploy -> Manage deployments), like https://script.google.com/macros/s/AKfy.../exec"
+  need_env
+  local page
+  page="$(curl -sL --max-time 20 "$url" || true)"
+  if ! grep -qE 'bridge endpoint|attachment endpoint' <<<"$page"; then
+    echo "WARNING: the Web App did not answer as expected. Check that it is deployed with" >&2
+    echo "         'Execute as: Me' and 'Who has access: Anyone', and that setup ran." >&2
+    echo "         If your Google admin does not allow 'Anyone', skip the Web App: everything still works, just slower." >&2
+    exit 1
+  fi
+  local pairs=("BRIDGE_WEBAPP_URL=$url")
+  if [[ -z "$(setting BRIDGE_WEBAPP_SECRET)$(setting ATTACHMENT_FETCH_SECRET)" ]]; then
+    die "no BRIDGE_WEBAPP_SECRET yet: run 'gws-mcp-ctl apps-script', put the block into Apps Script, run setup, then try again"
+  fi
+  # A legacy ATTACHMENT_FETCH_URL would be shadowed by the new name; drop the old one.
+  if [[ -n "$(setting ATTACHMENT_FETCH_URL)" ]]; then pairs+=("ATTACHMENT_FETCH_URL="); fi
+  apply_settings "${pairs[@]}"
+  echo "Fast bridge enabled. Remember: after pasting a newer gws-mcp.gs, publish a new Web App version"
+  echo "(Deploy -> Manage deployments -> Edit -> Version: New version)."
+}
+
+cmd_clients() {
+  local mcp="127.0.0.1:8767"
+  if [[ -r $ENV_FILE ]]; then
+    local v
+    v="$(setting MCP_LISTEN_ADDR)"
+    [[ -n $v ]] && mcp=$v
+  fi
+  cat <<EOF
+The MCP endpoint is http://$mcp/mcp (Streamable HTTP, no auth, this machine only).
+
+Claude Code
+  claude mcp add --transport http --scope user google-workspace http://$mcp/mcp
+
+Codex CLI (~/.codex/config.toml)
+  [mcp_servers.google-workspace]
+  url = "http://$mcp/mcp"
+
+Cursor (~/.cursor/mcp.json)
+  { "mcpServers": { "google-workspace": { "url": "http://$mcp/mcp" } } }
+
+VS Code (.vscode/mcp.json or the user mcp.json)
+  { "servers": { "google-workspace": { "type": "http", "url": "http://$mcp/mcp" } } }
+
+From another computer, forward the port over SSH and use the same URL there:
+  ssh -N -L ${mcp##*:}:$mcp $USER@$(hostname)
+
+ChatGPT: gws-mcp-ctl chatgpt --tunnel-id tunnel_... (see docs/clients.md)
+EOF
+}
+
+cmd_update() {
+  local want=${1:-}
+  if [[ -d $HOME_DIR/.git ]]; then
+    echo "This installation runs from a git checkout ($HOME_DIR). Update with:"
+    echo "  cd $HOME_DIR && git pull && make install"
+    exit 0
+  fi
+  local url="$REPO_URL/releases/latest/download/install.sh"
+  [[ -n $want ]] && url="$REPO_URL/releases/download/$want/install.sh"
+  local tmp
+  tmp="$(mktemp)"
+  # shellcheck disable=SC2064 # expand now: $tmp is local
+  trap "rm -f '$tmp'" EXIT
+  curl -fsSL "$url" -o "$tmp" || die "could not download $url"
+  GWS_MCP_VERSION="$want" bash "$tmp"
+}
+
+case ${1:-help} in
+  apps-script) shift; cmd_apps_script "$@" ;;
+  webapp) shift; cmd_webapp "$@" ;;
+  cloudflared) shift; exec sudo "$HOME_DIR/deploy/install-cloudflared.sh" "$@" ;;
+  clients) cmd_clients ;;
+  chatgpt) shift; exec "$HOME_DIR/deploy/install-chatgpt-tunnel.sh" "$@" ;;
+  status)
+    need_env
+    exec "$HOME_DIR/deploy/smoke-test.sh" "$(setting PUBLIC_URL)" ;;
+  set)
+    shift
+    [[ $# -gt 0 ]] || die "usage: gws-mcp-ctl set KEY=VALUE [KEY=VALUE ...]"
+    for pair in "$@"; do
+      [[ $pair =~ ^[A-Z][A-Z0-9_]*=[^[:cntrl:]]*$ ]] || die "not KEY=VALUE: $pair"
+    done
+    apply_settings "$@" ;;
+  logs) exec journalctl --user -u "$UNIT" -f -o cat ;;
+  restart) need_env; restart_checked ;;
+  backup) shift; exec "$HOME_DIR/deploy/backup.sh" "$@" ;;
+  update) shift; cmd_update "$@" ;;
+  version) "$BIN" version ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

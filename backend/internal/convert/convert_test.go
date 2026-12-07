@@ -6,7 +6,9 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,7 +48,8 @@ func TestConverterSandboxAndLimits(t *testing.T) {
 	if sandboxed {
 		// Inside the sandbox the converter sees no home directory and no network.
 		out, err := c.run(context.Background(), nil, "sh", "-c", "ls /home 2>&1; cat /etc/hostname 2>&1; getent hosts example.com || echo no-network")
-		if err != nil || strings.Contains(string(out), "daniel") || !strings.Contains(string(out), "no-network") {
+		home := filepath.Base(os.Getenv("HOME"))
+		if err != nil || (len(home) > 1 && strings.Contains(string(out), home)) || !strings.Contains(string(out), "no-network") {
 			t.Fatalf("sandbox is leaky: %q %v", out, err)
 		}
 	}

@@ -12,9 +12,9 @@ const { spawnSync } = require('child_process');
 
 const APPS_SCRIPT_DIR = path.join(__dirname, '..', '..', 'apps-script');
 
-function scriptFiles(order) {
+function scriptFiles(order, dir = APPS_SCRIPT_DIR) {
   if (order) return order;
-  return fs.readdirSync(APPS_SCRIPT_DIR).filter((f) => f.endsWith('.gs')).sort();
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.gs')).sort();
 }
 
 // --- UrlFetchApp ------------------------------------------------------------
@@ -553,7 +553,7 @@ class FakeMailbox {
 
 class SimulatedKill extends Error {}
 
-function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => u, files = null, globals = {} } = {}) {
+function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => u, files = null, dir = APPS_SCRIPT_DIR, globals = {} } = {}) {
   const mailbox = new FakeMailbox(me);
   const props = new Map();
   const triggers = [];
@@ -650,8 +650,8 @@ function createRuntime({ me = 'student@school.example.org', rewriteUrl = (u) => 
   };
   Object.assign(sandbox, globals);
   const ctx = vm.createContext(sandbox);
-  for (const name of scriptFiles(files)) {
-    const filePath = path.join(APPS_SCRIPT_DIR, name);
+  for (const name of scriptFiles(files, dir)) {
+    const filePath = path.join(dir, name);
     vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: name });
   }
   rt.ctx = ctx;

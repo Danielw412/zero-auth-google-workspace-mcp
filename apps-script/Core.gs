@@ -20,11 +20,12 @@
  * Optional overrides use the names in DEFAULTS (core + each service's defaults).
  *
  * Core manual helpers (select in the editor's function menu, then Run):
- *   testBackendConnectivity, runFullSyncNow, installTrigger, removeTrigger,
+ *   setup (Setup.gs: first-time setup), testBackendConnectivity, runFullSyncNow,
+ *   installTrigger, removeTrigger,
  *   showStatus, resetSyncState
  */
 
-var VERSION = '2.1.0';
+var VERSION = '2.2.0';
 
 // Order-independent global registry shared across all *.gs files in this project.
 var GWS = (typeof GWS !== 'undefined' && GWS) || {
